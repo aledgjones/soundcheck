@@ -252,7 +252,8 @@ fn stale_reader(ping: &Ping, built: Option<&str>, booted_at: Option<u64>) -> Opt
     None
 }
 
-/// The reader's link to the simulator broke; only a simulator reboot mends it (2026-10-23: five times in one run).
+/// The reader's link to the simulator broke: a fresh reader mends a dead session, a simulator reboot the rest
+/// (2026-10-23: five times in one run).
 fn lost_channel(e: &DriverError) -> bool {
     e.to_string().contains("Channel disconnected")
 }
@@ -260,6 +261,11 @@ fn lost_channel(e: &DriverError) -> bool {
 /// At most one simulator reboot for a lost channel in this window, so a reader that keeps failing isn't rebooted
 /// in a loop.
 const RECOVERY_COOLDOWN: Duration = Duration::from_secs(120);
+
+const READER_ANSWERS_IN: Duration = Duration::from_secs(15);
+
+/// A little over the 120 s the reader gives its session to open (`idb-bootstrap-once.patch`).
+const FIRST_READ_IN: Duration = Duration::from_secs(130);
 
 /// The app's launch limit; the Mac's own limits are in [`crate::host`].
 const MAX_LAUNCH_MS: u64 = 20_000;
@@ -482,11 +488,19 @@ impl Ios {
     }
 
     async fn reader_get(&self, path: &str) -> Result<String> {
-        let body = self.reader_get_bytes(path).await?;
+        self.reader_get_within(path, READER_ANSWERS_IN).await
+    }
+
+    async fn reader_get_within(&self, path: &str, within: Duration) -> Result<String> {
+        let body = self.reader_bytes_within(path, within).await?;
         Ok(String::from_utf8_lossy(&body).into_owned())
     }
 
     async fn reader_get_bytes(&self, path: &str) -> Result<Vec<u8>> {
+        self.reader_bytes_within(path, READER_ANSWERS_IN).await
+    }
+
+    async fn reader_bytes_within(&self, path: &str, within: Duration) -> Result<Vec<u8>> {
         let get = async {
             let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", self.port)).await?;
             stream
@@ -496,9 +510,14 @@ impl Ios {
             stream.read_to_end(&mut buf).await?;
             std::io::Result::Ok(buf)
         };
-        let response = timeout(Duration::from_secs(15), get)
+        let response = timeout(within, get)
             .await
-            .map_err(|_| device("the reader didn't answer within 15 s"))?
+            .map_err(|_| {
+                device(format!(
+                    "the reader didn't answer within {} s",
+                    within.as_secs()
+                ))
+            })?
             .map_err(device)?;
         let split = response
             .windows(4)
@@ -636,14 +655,16 @@ impl Ios {
         Err(device("the iOS reader didn't start"))
     }
 
-    /// A fresh reader's first read, given a minute: just after a boot the simulator's automation session takes a
-    /// while to come up ("Timed out creating the simulator remote automation session").
+    /// A fresh reader's first read opens its automation session, which waits for the simulator to load
+    /// Accessibility: 20 s and more after a boot on a busy Mac. It's one request given that long, because every
+    /// request given up on waits in testmanagerd, and their sessions all closing as the load ends crashes it
+    /// (2026-11-30: eight times in one run).
     async fn first_read(&self, path: &str) -> Result<String> {
         let started = std::time::Instant::now();
         loop {
-            match self.reader_get(path).await {
+            match self.reader_get_within(path, FIRST_READ_IN).await {
                 Ok(json) => return Ok(json),
-                Err(e) if lost_channel(&e) || started.elapsed() > Duration::from_secs(60) => {
+                Err(e) if lost_channel(&e) || started.elapsed() > FIRST_READ_IN => {
                     return Err(e);
                 }
                 Err(_) => sleep(Duration::from_secs(1)).await,
@@ -668,7 +689,7 @@ impl Ios {
             match self.reader_get(path).await {
                 Ok(json) if has_content(&json) => return Ok(json),
                 Ok(json) => last = device(format!("an empty screen: {}", json.trim())),
-                Err(e) if lost_channel(&e) => return Err(self.recover(e).await),
+                Err(e) if lost_channel(&e) => return self.mend(path, e).await,
                 Err(e) => {
                     last = e;
                     break;
@@ -681,7 +702,22 @@ impl Ios {
         Err(last)
     }
 
-    /// Mends a reader that lost its channel to the simulator the way only a reboot does: stops the reader, reboots
+    /// A reader whose session died with the app still up (testmanagerd restarted under it) reads again through a
+    /// fresh reader's session, and the spec goes on; the simulator is rebooted only when that can't read either.
+    async fn mend(&self, path: &str, cause: DriverError) -> Result<String> {
+        self.stop_reader().await;
+        if self.ensure_reader().await.is_ok()
+            && let Ok(json) = self.first_read(path).await
+        {
+            self.note_restart(format!(
+                "restarted the reader: it lost its channel ({cause})"
+            ));
+            return Ok(json);
+        }
+        Err(self.recover(cause).await)
+    }
+
+    /// Mends a reader no fresh one can stand in for the way only a reboot does: stops the reader, reboots
     /// the simulator, starts a fresh reader and checks it reads. The app's state is gone with the reboot, so the
     /// call that hit it fails with a harness error saying so; the next spec starts on the working reader.
     async fn recover(&self, cause: DriverError) -> DriverError {

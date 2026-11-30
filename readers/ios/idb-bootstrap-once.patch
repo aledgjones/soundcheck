@@ -1,8 +1,8 @@
 diff --git a/FBSimulatorControl/Commands/FBSimulatorAccessibilityCommands.swift b/FBSimulatorControl/Commands/FBSimulatorAccessibilityCommands.swift
-index db91112..f716859 100644
+index db91112..ae86ab2 100644
 --- a/FBSimulatorControl/Commands/FBSimulatorAccessibilityCommands.swift
 +++ b/FBSimulatorControl/Commands/FBSimulatorAccessibilityCommands.swift
-@@ -120,15 +120,37 @@ public final class FBSimulatorAccessibilityCommands: NSObject, AsyncAccessibilit
+@@ -120,15 +120,39 @@ public final class FBSimulatorAccessibilityCommands: NSObject, AsyncAccessibilit
        throw FBAccessibilityError.accessibilityUnavailable
      }
      try FBSimulatorControlFrameworkLoader.accessibilityFrameworks.loadPrivateFrameworks(simulator.logger)
@@ -13,12 +13,14 @@ index db91112..f716859 100644
 -        logger: simulator.logger
 -      )
 +    // soundcheck: each bootstrap leaves a listener in the simulator's testmanagerd, which refuses new channels
-+    // after a few hundred, so bootstrap once per simulator for this process.
++    // after a few hundred, so bootstrap once per simulator for this process. Given as long as testmanagerd gives
++    // Accessibility to load after a boot: each request given up on sooner waits in it, and their sessions all
++    // closing as the load ends crashes it.
 +    if Self.requiresAccessibilityBootstrap(for: simulator.osVersion.version), Self.claimBootstrap(simulator.udid) {
 +      do {
 +        try FBSimulatorControlFrameworkLoader.bootstrapAccessibility(
 +          forSimulatorDevice: simulator.device,
-+          timeout: 5,
++          timeout: 120,
 +          logger: simulator.logger
 +        )
 +      } catch {
