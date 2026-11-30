@@ -2049,41 +2049,44 @@ impl Hub {
             format!("{base}-tree.txt"),
             format!("{base}-errors.txt"),
         ];
-        let saved = self
-            .on_device(platform, async |d| {
-                let mut saved = Vec::new();
-                if crate::report::capture_shot(&dir.join(&names[0]), async |png| {
-                    d.device.screenshot(png).await
-                })
-                .await
-                .is_ok()
-                {
-                    saved.push(names[0].clone());
-                }
-                if let Ok(tree) = d.see(None, true).await {
-                    let lines: Vec<String> = tree
-                        .iter()
-                        .map(|e| {
-                            let (x, y) = e.tap_point();
-                            format!("{x:.0},{y:.0}\t{}", e.line())
-                        })
-                        .collect();
-                    if std::fs::write(dir.join(&names[1]), lines.join("\n")).is_ok() {
-                        saved.push(names[1].clone());
-                    }
-                }
-                let errors = d.device.errors().await.unwrap_or_default();
-                let text = if errors.is_empty() {
-                    "No errors since launch.".to_string()
-                } else {
-                    errors.join("\n")
-                };
-                if std::fs::write(dir.join(&names[2]), text).is_ok() {
-                    saved.push(names[2].clone());
-                }
-                Ok(saved)
+        let captured = self.on_device(platform, async |d| {
+            let mut saved = Vec::new();
+            if crate::report::capture_shot(&dir.join(&names[0]), async |png| {
+                d.device.screenshot(png).await
             })
-            .await;
+            .await
+            .is_ok()
+            {
+                saved.push(names[0].clone());
+            }
+            if let Ok(tree) = d.see(None, true).await {
+                let lines: Vec<String> = tree
+                    .iter()
+                    .map(|e| {
+                        let (x, y) = e.tap_point();
+                        format!("{x:.0},{y:.0}\t{}", e.line())
+                    })
+                    .collect();
+                if std::fs::write(dir.join(&names[1]), lines.join("\n")).is_ok() {
+                    saved.push(names[1].clone());
+                }
+            }
+            let errors = d.device.errors().await.unwrap_or_default();
+            let text = if errors.is_empty() {
+                "No errors since launch.".to_string()
+            } else {
+                errors.join("\n")
+            };
+            if std::fs::write(dir.join(&names[2]), text).is_ok() {
+                saved.push(names[2].clone());
+            }
+            Ok(saved)
+        });
+        // A device that never answers would hold the post, and its platform's next spec, for good; the health
+        // reading that follows restarts it.
+        let saved = tokio::time::timeout(HEALTH_ANSWERS_IN, captured)
+            .await
+            .unwrap_or_else(|_| Ok(Vec::new()));
         earlier.extend(saved.unwrap_or_default());
         earlier
     }
