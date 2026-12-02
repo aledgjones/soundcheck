@@ -3,9 +3,13 @@ use crate::run::journal::Entry;
 use crate::run::model::{Answer, Claim};
 use crate::suite::config::Platform;
 
+/// A wait for a busy Mac this long is told to the coordinator; a shorter one is only a note in the record.
+const LONG_HOST_WAIT_MS: u64 = 3 * 60_000;
+
 /// Picks out of the journal what needs the coordinator, for `soundcheck attention` (SA-1051). The server dispatches,
 /// restarts devices and has claims reviewed by itself, so that's little: the run paused, a claim no reviewer settled,
-/// an `install_build` ending, a restart that failed.
+/// an `install_build` ending, a restart that failed, a spec filed BLOCKED because its reset kept failing, a long wait
+/// for a busy Mac.
 #[derive(Default)]
 pub struct Attention {
     /// Platforms whose `install_build` is under way: only their builds are news, not the ones a run logs at its start.
@@ -38,6 +42,13 @@ impl Attention {
             Event::Reviewer {
                 unsettled: Some(_), ..
             } => true,
+            // Filed BLOCKED by the harness, not the app: a seed that throws does this to every spec that uses it.
+            Event::ResetFailed { .. } => true,
+            // Journalled once, by the dispatch that ends the wait, so there's no tick to count.
+            Event::HostBusy { waited_ms, .. } => *waited_ms >= LONG_HOST_WAIT_MS,
+            // `interrupted` leaves nothing to do: the row is queued again without using an attempt, and when a tester
+            // that couldn't run caused it, the pause that follows is what the coordinator hears.
+            Event::Interrupted { .. } => false,
             _ => false,
         };
         wanted.then(|| summary(entry))

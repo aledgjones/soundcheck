@@ -89,7 +89,8 @@ enum Command {
         remote: bool,
     },
     /// Wait until the run needs its coordinator, say why and exit: the run paused itself, a claim no reviewer
-    /// settled, an install ending, a restart that failed, every row filed, the server stopping. Run it in the
+    /// settled, an install ending, a restart or a reset that failed, a long wait for a busy Mac, every row filed, a
+    /// start that failed, the server stopping. Run it in the
     /// background and again after each exit: it keeps its own place in the run's folder, so nothing is missed.
     Attention {
         /// The run's folder (holding server.json).
@@ -791,7 +792,8 @@ fn run_command(args: RunArgs) -> Result<()> {
         match started {
             Ok(()) => {}
             Err(why) => {
-                // Said now, so whoever started the run hears at once; the page shows it until a new run takes the
+                // Said now, so whoever started the run hears at once; `soundcheck attention` reads it from the server
+                // and the page shows it until a new run takes the
                 // port, the server is stopped, or the wait runs out.
                 eprintln!("soundcheck: {why:#}");
                 eprintln!("soundcheck: once that's fixed, start run {run_id} again with --open {run_id}");
@@ -1047,7 +1049,9 @@ const ATTENTION_CURSOR: &str = "attention.cursor";
 const ATTENTION_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Waits for the journal to say something the coordinator must act on, prints it and exits (SA-1051). Its place in
-/// the journal is saved as it exits, so the next call carries on from there and a call that's killed loses nothing.
+/// the journal is saved as it exits, so the next call carries on from there and a call that's killed loses nothing. A
+/// start that fails isn't in the journal (the run tested nothing), so that's asked of the server, which stays up to
+/// show why.
 fn attention_command(run_dir: &Path) -> Result<()> {
     use serve::events::Attention;
     use soundcheck::run::journal::Entry;
@@ -1074,20 +1078,23 @@ fn attention_command(run_dir: &Path) -> Result<()> {
     let (last, lines) = runtime.block_on(async {
         let client = reqwest::Client::new();
         // server.json outlives its server, and another run may hold the port by now: its events aren't this run's.
-        let serving: Option<serve::Summary> = match client.get(format!("{url}/summary")).send().await {
-            Ok(response) => response.json().await.ok(),
-            Err(_) => None,
+        let summary = async || -> Option<serve::Summary> {
+            match client.get(format!("{url}/summary")).send().await {
+                Ok(response) => response.json().await.ok(),
+                Err(_) => None,
+            }
         };
         let here = std::fs::canonicalize(run_dir).unwrap_or_else(|_| run_dir.to_path_buf());
 
-        if serving.is_none_or(|s| s.folder != here) {
+        if summary().await.is_none_or(|s| s.folder != here) {
             bail!(
                 "this run's server isn't up; open the run again with `soundcheck run <suite> --open <id>`"
             );
         }
 
+        // With `nudge` the stream also sends a line that isn't an entry whenever the start moves on or fails.
         let mut response = client
-            .get(format!("{url}/events?after={cursor}"))
+            .get(format!("{url}/events?after={cursor}&nudge=true"))
             .send()
             .await
             .context("the run's server isn't up; open the run again with `soundcheck run <suite> --open <id>`")?
@@ -1095,7 +1102,24 @@ fn attention_command(run_dir: &Path) -> Result<()> {
         let mut pending = Vec::new();
         let mut lines: Vec<String> = Vec::new();
         let mut last = cursor;
+        // Asked once the stream is open too, so a start that failed before this call is told, not waited on.
+        let mut start_moved = true;
         loop {
+            if start_moved {
+                start_moved = false;
+
+                if let Some(why) = summary().await.and_then(|s| s.start_failed) {
+                    let id = soundcheck::run::saved::read_info(run_dir)
+                        .map(|info| info.id)
+                        .unwrap_or_default();
+                    lines.push(format!(
+                        "the run couldn't start: {why}; once that's fixed, start it again with --open {id}"
+                    ));
+                    // The server only shows why from here on: nothing more will happen.
+                    break;
+                }
+            }
+
             // Once there's something to say, a short quiet ends the wait; until then it waits as long as it takes.
             let chunk = if lines.is_empty() {
                 response.chunk().await
@@ -1114,7 +1138,14 @@ fn attention_command(run_dir: &Path) -> Result<()> {
             let mut asked = false;
             while let Some(end) = pending.iter().position(|&b| b == b'\n') {
                 let line: Vec<u8> = pending.drain(..=end).collect();
-                let entry: Entry = serde_json::from_slice(&line)?;
+                let line: serde_json::Value = serde_json::from_slice(&line)?;
+
+                if line.get("event").is_none() {
+                    start_moved = true;
+                    continue;
+                }
+
+                let entry: Entry = serde_json::from_value(line)?;
                 last = entry.seq;
 
                 if let Some(line) = attention.of(&entry) {
@@ -1128,12 +1159,7 @@ fn attention_command(run_dir: &Path) -> Result<()> {
                 continue;
             }
 
-            let summary: Option<serve::Summary> = match client.get(format!("{url}/summary")).send().await {
-                Ok(response) => response.json().await.ok(),
-                Err(_) => None,
-            };
-
-            if let Some(s) = summary
+            if let Some(s) = summary().await
                 && !s.finished
                 && s.left == 0
                 && s.side_finds == 0

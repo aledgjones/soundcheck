@@ -235,6 +235,9 @@ pub struct Summary {
     pub side_finds: usize,
     /// A trial on uncommitted code, which files no tickets.
     pub uncommitted: bool,
+    /// Why the run couldn't start, while its server stays up to show it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_failed: Option<String>,
 }
 
 /// What `queue` did: rows that joined the run, and rows queued again with what each was.
@@ -1536,6 +1539,7 @@ impl Hub {
             review,
             side_finds: state.pending_finds.len(),
             uncommitted: self.uncommitted,
+            start_failed: self.start_state().and_then(|s| s.failed),
         }
     }
 
@@ -2441,8 +2445,8 @@ async fn runs_index(State(hub): State<Arc<Hub>>) -> Response {
 struct EventsQuery {
     #[serde(default)]
     after: u64,
-    /// The live page also hears when it should redraw for something outside the journal, as a line with the last
-    /// entry's `seq` again.
+    /// `soundcheck attention` also hears when the start moves on or fails, which isn't in the journal, as a line
+    /// with the last entry's `seq` again.
     #[serde(default)]
     nudge: bool,
 }

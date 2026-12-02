@@ -91,6 +91,8 @@ async fn server_hub_as(
         ))
         .join("20261021-090000");
     std::fs::create_dir_all(&dir).unwrap();
+    // As `soundcheck run` names it: `attention` checks the server it reaches is serving this folder.
+    let dir = std::fs::canonicalize(&dir).unwrap();
     let run = Run::open(plan, &dir.join("journal.jsonl"), serve::now_ms()).unwrap();
     let mut hub = Hub::without_devices(
         suite,
@@ -2723,4 +2725,135 @@ fn attention_picks_out_what_needs_the_coordinator() {
     assert!(!heard(
         json!({ "event": "stalled", "token": "annotations/001-draw#1@android", "reason": "silent" })
     ));
+}
+
+#[test]
+fn attention_tells_a_failed_reset_and_a_long_wait_for_the_mac() {
+    let mut attention = serve::events::Attention::default();
+    let mut seq = 0;
+    let mut heard = |event: Value| {
+        seq += 1;
+        let mut entry = json!({ "seq": seq, "at": 0 });
+        entry
+            .as_object_mut()
+            .unwrap()
+            .extend(event.as_object().unwrap().clone());
+        attention.of(&serde_json::from_value(entry).unwrap())
+    };
+    let reset = json!({ "event": "reset-failed", "spec": DRAW, "platform": "android", "reason": "seed.mjs exited 1" });
+    assert_eq!(
+        heard(reset.clone()).as_deref(),
+        Some("#1 annotations/001-draw on android: reset failed (seed.mjs exited 1); filed BLOCKED")
+    );
+    assert!(
+        heard(reset).is_some(),
+        "queued again and filed BLOCKED again is news again"
+    );
+    let waited = |ms: u64, settled: bool| json!({ "event": "host-busy", "platform": "ios", "spec": DRAW, "reason": "CPU 93% busy", "waited_ms": ms, "settled": settled });
+    assert_eq!(
+        heard(waited(45_000, true)),
+        None,
+        "a short wait is the server's own business"
+    );
+    assert_eq!(
+        heard(waited(240_000, true)).as_deref(),
+        Some("#4 ios waited 240 s for the Mac before annotations/001-draw (CPU 93% busy)")
+    );
+    assert_eq!(
+        heard(waited(600_000, false)).as_deref(),
+        Some(
+            "#5 ios waited 600 s for the Mac before annotations/001-draw (CPU 93% busy); the Mac didn't settle, so specs go ahead anyway"
+        )
+    );
+    assert_eq!(
+        heard(json!({ "event": "interrupted", "token": "annotations/001-draw#1@android" })),
+        None,
+        "the row is queued again by itself"
+    );
+}
+
+/// `soundcheck attention` on the run in `dir`, served at `url`: what it printed once it exited.
+async fn attention_says(url: &str, dir: &Path, before_it_ends: impl FnOnce()) -> String {
+    std::fs::write(dir.join("server.json"), json!({ "url": url }).to_string()).unwrap();
+    let attention = std::process::Command::new(env!("CARGO_BIN_EXE_soundcheck"))
+        .arg("attention")
+        .arg(dir)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Long enough for it to be waiting on the run's events.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    before_it_ends();
+    let output = tokio::time::timeout(
+        Duration::from_secs(20),
+        tokio::task::spawn_blocking(|| attention.wait_with_output().unwrap()),
+    )
+    .await
+    .expect("attention exits")
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn attention_tells_a_start_that_fails_while_it_waits_or_before_it_was_asked() {
+    let (server, url, dir, hub) = server_hub(&[ANDROID]).await;
+    hub.begin_start(vec!["the suite lints clean".into()]);
+    hub.start_step("android: building and installing the app");
+
+    let failing = hub.clone();
+    let said = attention_says(&url, &dir, move || {
+        failing
+            .start_failed("android: the install hook failed: INSTALL_FAILED_INSUFFICIENT_STORAGE")
+    })
+    .await;
+    let told = "the run couldn't start: android: the install hook failed: INSTALL_FAILED_INSUFFICIENT_STORAGE; once that's fixed, start it again with --open";
+    assert!(said.starts_with(told), "{said}");
+    assert_eq!(said.lines().count(), 1, "{said}");
+
+    // One asked while the server is still up to show why says it too, rather than wait.
+    let again = attention_says(&url, &dir, || {}).await;
+    assert!(again.starts_with(told), "{again}");
+    assert!(
+        journal(&dir).is_empty(),
+        "a start that failed tested nothing"
+    );
+    server.shutdown.cancel();
+}
+
+#[tokio::test]
+async fn the_summary_says_why_a_start_failed_and_the_events_stream_nudges() {
+    let (server, url, _, hub) = server_hub(&[ANDROID]).await;
+    hub.begin_start(Vec::new());
+    let summary: serve::Summary = reqwest::get(format!("{url}/summary"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(summary.start_failed, None);
+    let mut events = reqwest::get(format!("{url}/events?nudge=true"))
+        .await
+        .unwrap();
+
+    hub.start_failed("no device answers");
+    let line = tokio::time::timeout(Duration::from_secs(5), events.chunk())
+        .await
+        .expect("a nudge")
+        .unwrap()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&line).trim(), r#"{"seq":0}"#);
+    let summary: serve::Summary = reqwest::get(format!("{url}/summary"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(summary.start_failed.as_deref(), Some("no device answers"));
+    server.shutdown.cancel();
 }
