@@ -46,7 +46,8 @@ impl Element {
         )
     }
 
-    /// How `see` prints it: `label = value` when the value differs, then its states.
+    /// How `see` prints it: `label = value` when the value differs, then its states. A value that starts or ends with
+    /// a space is quoted, so one that's only spaces doesn't read as empty.
     pub fn line(&self) -> String {
         let mut line = self.label.clone();
         if let Some(value) = self
@@ -55,7 +56,12 @@ impl Element {
             .filter(|v| *v != self.label && !v.is_empty())
         {
             line.push_str(" = ");
-            line.push_str(value);
+
+            if value.trim() == value {
+                line.push_str(value);
+            } else {
+                line.push_str(&format!("\"{value}\""));
+            }
         }
         let mut states = Vec::new();
         if !self.enabled {
@@ -109,5 +115,19 @@ mod tests {
             ..Element::default()
         };
         assert_eq!(field.line(), "Title = Opener (disabled)");
+    }
+
+    #[test]
+    fn a_line_quotes_a_value_with_spaces_at_its_ends() {
+        let mut field = Element {
+            label: "Collection name".into(),
+            value: Some("   ".into()),
+            enabled: true,
+            focused: true,
+            ..Element::default()
+        };
+        assert_eq!(field.line(), "Collection name = \"   \" (focused)");
+        field.value = Some("Hymns ".into());
+        assert_eq!(field.line(), "Collection name = \"Hymns \" (focused)");
     }
 }

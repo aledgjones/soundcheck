@@ -73,6 +73,21 @@ async fn the_web_driver_reads_and_drives_a_real_page() {
         driver.expect(&m("Title")).await.unwrap().value.as_deref(),
         Some("Opener")
     );
+    // A field's spaces are part of its value: read back, checked and shown as they are.
+    driver.fill(&m("Title"), "   ").await.unwrap();
+    let title = driver.expect(&m("Title")).await.unwrap();
+    assert_eq!(title.value.as_deref(), Some("   "));
+    assert_eq!(title.line(), "Title = \"   \" (focused)");
+    driver.fill(&m("Title"), "Opener").await.unwrap();
+    driver.type_checked("  ").await.unwrap();
+    let title = driver.expect(&m("Title")).await.unwrap();
+    assert_eq!(title.line(), "Title = \"Opener  \" (focused)");
+    driver.fill(&m("Title"), "Hymns ").await.unwrap();
+    assert_eq!(
+        driver.expect(&m("Title")).await.unwrap().value.as_deref(),
+        Some("Hymns ")
+    );
+    driver.fill(&m("Title"), "Opener").await.unwrap();
 
     let hover = driver.expect(&m("Hover me")).await.unwrap();
     let (x, y) = hover.tap_point();

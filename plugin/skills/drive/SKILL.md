@@ -18,7 +18,7 @@ allowed-tools:
 
 ## The loop
 
-1. `see` first: what's on screen, as a screen reader gets it, one element a line with its tap point. `see --all` adds elements labelled only by an id.
+1. `see` first: what's on screen, as a screen reader gets it, one element a line with its tap point, as `label = value (states)`; a value that starts or ends with a space is in double quotes (`Name = "   "`). `see --all` adds elements labelled only by an id.
 2. Act on an element by its label exactly as `see` prints it (`prefix:` and `re:` match part of it). Use `at:x,y` only when there's no label, and say so to the person: a control with no label is worth knowing about.
 3. `see` again to check what happened. After anything odd, `errors` lists crashes and app errors since the last launch.
 

@@ -28,9 +28,15 @@ fn device(e: impl std::fmt::Display) -> DriverError {
 }
 
 fn text(node: &Value, key: &str) -> Option<String> {
+    value_text(node, key)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// As it stands: a field's spaces are part of the value it holds.
+fn value_text(node: &Value, key: &str) -> Option<String> {
     node.get(key)
         .and_then(Value::as_str)
-        .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
 }
@@ -65,10 +71,11 @@ pub fn parse(json: &str, all: bool) -> Result<Vec<Element>> {
         }
         let (label, value, id) = (
             text(node, "AXLabel"),
-            text(node, "AXValue"),
+            value_text(node, "AXValue"),
             text(node, "AXUniqueId"),
         );
-        let shown = match (label.clone().or(value.clone()), all) {
+        let named = label.is_some();
+        let shown = match (label.clone().or_else(|| text(node, "AXValue")), all) {
             (Some(s), _) => s,
             (None, true) if id.is_some() => id.clone().unwrap_or_default(),
             _ => continue,
@@ -95,7 +102,15 @@ pub fn parse(json: &str, all: bool) -> Result<Vec<Element>> {
             .map(|t| t.iter().filter_map(Value::as_str).collect())
             .unwrap_or_default();
         out.push(Element {
-            value: value.filter(|v| !switch && *v != shown),
+            // A value that only repeats the label says nothing; a label taken from the value keeps the value's spaces.
+            value: value.filter(|v| {
+                !switch
+                    && if named {
+                        v.trim() != shown
+                    } else {
+                        *v != shown
+                    }
+            }),
             checked: switch.then(|| text(node, "AXValue").as_deref() == Some("1")),
             selected: traits.contains(&"Selected").then_some(true),
             label: shown,
@@ -1369,5 +1384,41 @@ mod tests {
             .map(|e| e.label.clone())
             .collect();
         assert!(seen.contains(&"score-row-icon".to_string()));
+    }
+
+    #[test]
+    fn a_fields_value_keeps_its_spaces() {
+        let field = |label: Option<&str>, value: &str, y: f64| {
+            let mut node = serde_json::json!({"type": "TextField", "AXValue": value,
+                "frame": {"x": 0.0, "y": y, "width": 300.0, "height": 40.0}});
+
+            if let Some(label) = label {
+                node["AXLabel"] = label.into();
+            }
+
+            node
+        };
+        let tree = serde_json::json!([{"type": "Application",
+        "frame": {"x": 0.0, "y": 0.0, "width": 1032.0, "height": 1376.0},
+        "children": [
+            field(Some("Collection name"), "   ", 0.0),
+            field(Some("Composer"), "Bach ", 50.0),
+            field(Some(" Title "), "Title", 100.0),
+            field(None, " Opener", 150.0),
+            field(None, "   ", 200.0),
+        ]}]);
+        let seen = parse(&tree.to_string(), false).unwrap();
+        let lines: Vec<_> = seen.iter().map(Element::line).collect();
+        assert_eq!(
+            lines,
+            [
+                "Collection name = \"   \"",
+                "Composer = \"Bach \"",
+                "Title",
+                "Opener = \" Opener\"",
+            ],
+            "labels stay trimmed, and a field with neither label nor text is left out"
+        );
+        assert_eq!(seen[0].value.as_deref(), Some("   "));
     }
 }

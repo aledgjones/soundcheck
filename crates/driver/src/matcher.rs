@@ -49,7 +49,8 @@ impl Matcher {
     /// Matches the label, value or id, or the whole `see` line, so a line copied from `see` names the same element.
     pub fn matches(&self, e: &Element) -> bool {
         self.test(&e.label)
-            || e.value.as_deref().is_some_and(|v| self.test(v))
+            // A value is read with its spaces; named without them, it's still the same element.
+            || e.value.as_deref().is_some_and(|v| self.test(v) || self.test(v.trim()))
             || e.id.as_deref().is_some_and(|v| self.test(v))
             || self.test(&e.line())
             || self.placeholder_label(e)

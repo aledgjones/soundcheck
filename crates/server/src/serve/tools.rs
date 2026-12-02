@@ -1095,7 +1095,7 @@ impl Tools {
     }
 
     #[tool(
-        description = "Tester: what's on screen, as a screen reader gets it: one line per element, `x,y<TAB>label = value (states)`. `filter` narrows it; `all` includes what a screen reader skips."
+        description = "Tester: what's on screen, as a screen reader gets it: one line per element, `x,y<TAB>label = value (states)`. A value that starts or ends with a space is in double quotes (`Name = \"   \"`), so spaces alone don't read as empty. `filter` narrows it; `all` includes what a screen reader skips."
     )]
     async fn see(&self, Parameters(p): Parameters<SeeParams>) -> Result<CallToolResult, ErrorData> {
         self.device("see", &p.token, async |d| {

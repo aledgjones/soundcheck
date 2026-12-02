@@ -232,14 +232,20 @@ fn device(e: impl std::fmt::Display) -> DriverError {
     DriverError::Device(e.to_string())
 }
 
+/// A node's role or name, trimmed.
 fn text(v: &Option<AxValue>) -> Option<String> {
+    let s = value_text(v)?.trim().to_string();
+    (!s.is_empty()).then_some(s)
+}
+
+/// A node's value as it stands: a field's spaces are part of what it holds.
+fn value_text(v: &Option<AxValue>) -> Option<String> {
     let value = v.as_ref()?.value.as_ref()?;
     let s = match value {
         serde_json::Value::String(s) => s.clone(),
         serde_json::Value::Null => return None,
         other => other.to_string(),
     };
-    let s = s.trim().to_string();
     (!s.is_empty()).then_some(s)
 }
 
@@ -1025,8 +1031,8 @@ impl Device for Chrome {
                 continue;
             }
             let name = text(&node.name);
-            let value = text(&node.value);
-            let Some(label) = name.clone().or_else(|| value.clone()) else {
+            let value = value_text(&node.value);
+            let Some(label) = name.clone().or_else(|| text(&node.value)) else {
                 continue;
             };
             let Some(backend) = node.backend_dom_node_id else {
@@ -1062,7 +1068,7 @@ impl Device for Chrome {
             let flag = |name| property(node, name).map(|v| v == "true");
             let element = Element {
                 label,
-                value: value.filter(|v| Some(v) != name.as_ref()),
+                value: value.filter(|v| name.as_deref() != Some(v.trim())),
                 id: None,
                 role,
                 frame,

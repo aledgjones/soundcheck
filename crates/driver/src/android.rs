@@ -1143,4 +1143,28 @@ mod tests {
         let region = touchable_region(out).unwrap();
         assert_eq!((region.y, region.height), (1824.0, 736.0));
     }
+
+    #[test]
+    fn a_fields_value_keeps_its_spaces() {
+        let field = |text: &str, y: u32| {
+            format!(
+                r#"<node index="0" text="{text}" resource-id="" class="android.widget.EditText" content-desc="Collection name" clickable="true" enabled="true" focused="true" bounds="[0,{y}][800,{}]" />"#,
+                y + 60
+            )
+        };
+        let xml = format!(
+            r#"<hierarchy rotation="0"><node index="0" text="" class="android.widget.FrameLayout" content-desc="" bounds="[0,0][1600,2560]">{}{}</node></hierarchy>"#,
+            field("   ", 0),
+            field("Hymns ", 100)
+        );
+        let seen = parse(&xml, false);
+        let lines: Vec<_> = seen.iter().map(Element::line).collect();
+        assert_eq!(
+            lines,
+            [
+                "Collection name = \"   \" (focused)",
+                "Collection name = \"Hymns \" (focused)"
+            ]
+        );
+    }
 }

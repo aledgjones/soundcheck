@@ -570,3 +570,34 @@ async fn fill_never_clears_a_field_that_wont_take_focus() {
         "{actions:?}"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn fill_and_type_check_spaces_as_they_landed_and_see_shows_them() {
+    for text in ["   ", "Hymns "] {
+        let mut field = el("Collection name", 0.0);
+        field.focused = true;
+        field.role = Some("field".into());
+        let driver = Driver::new(Fake::new(vec![vec![field]]));
+        driver.fill(&m("Collection name"), text).await.unwrap();
+        let seen = driver.see(None, false).await.unwrap();
+        assert_eq!(seen[0].value.as_deref(), Some(text));
+        assert_eq!(
+            seen[0].line(),
+            format!("Collection name = \"{text}\" (focused)")
+        );
+
+        driver.type_checked(text).await.unwrap();
+        // The same text with its spaces lost is keys dropped, as a person would see.
+        let lost = text.trim_end().to_string();
+        driver.device.typed.lock().unwrap().push(Some(lost.clone()));
+        let dropped = driver.type_checked(text).await;
+
+        if lost.is_empty() {
+            // Nothing readable changed, so there's nothing to check against.
+            continue;
+        }
+
+        let err = dropped.unwrap_err().to_string();
+        assert!(err.contains("Collection name shows \"Hymns\""), "{err}");
+    }
+}
