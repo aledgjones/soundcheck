@@ -1,5 +1,6 @@
 import { Component, type ComponentType, createContext, type FunctionComponent, h } from "preact";
 import { useContext, useEffect, useRef, useState } from "preact/hooks";
+import { keepAwake } from "./awake";
 import { follow } from "./follow";
 import { applyPatch } from "./patch";
 import { clock, formatTimes, span, stopwatch, useNow } from "./time";
@@ -812,6 +813,9 @@ export function App({ initial, live }: { initial: V.View; live: boolean }) {
       onConnected: setConnected,
     });
   }, [live]);
+
+  // The exported report is never live, so it holds no lock.
+  useEffect(() => (live ? keepAwake() : undefined), [live]);
 
   useEffect(() => {
     document.title = `${view.label} · soundcheck`;
