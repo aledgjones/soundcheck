@@ -45,6 +45,9 @@ impl Device for AnyDevice {
     async fn read_others(&self) -> Result<Vec<Element>> {
         each!(self, d => d.read_others().await)
     }
+    async fn shows(&self, element: &Element) -> Result<bool> {
+        each!(self, d => d.shows(element).await)
+    }
     async fn tap_at(&self, x: f64, y: f64) -> Result<()> {
         each!(self, d => d.tap_at(x, y).await)
     }

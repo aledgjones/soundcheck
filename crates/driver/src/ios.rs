@@ -687,9 +687,9 @@ impl Ios {
         }
     }
 
-    async fn screen_json(&self, all: bool) -> Result<String> {
-        self.screen_json_at(if all { "/describe" } else { "/describe?lean" })
-            .await
+    /// One tree serves both reads: `all` only changes what [`parse`] keeps.
+    async fn screen_json(&self) -> Result<String> {
+        self.screen_json_at("/describe").await
     }
 
     async fn screen_json_at(&self, path: &str) -> Result<String> {
@@ -753,7 +753,7 @@ impl Ios {
         let mended = async {
             self.restart().await?;
             self.ensure_reader().await?;
-            self.first_read("/describe?lean").await
+            self.first_read("/describe").await
         }
         .await;
         match mended {
@@ -921,7 +921,7 @@ impl Device for Ios {
     }
 
     async fn read(&self, all: bool) -> Result<Vec<Element>> {
-        parse(&self.screen_json(all).await?, all)
+        parse(&self.screen_json().await?, all)
     }
 
     async fn read_others(&self) -> Result<Vec<Element>> {
@@ -931,6 +931,19 @@ impl Device for Ios {
             Err(e) if lost_channel(&e) => Err(self.recover(e).await),
             Err(e) => Err(e),
         }
+    }
+
+    /// One hit-test, a few milliseconds: the element at the point must read exactly as it did, so one moved, relabelled,
+    /// covered by a sheet or nested under its hit (a row holding buttons) is read for again.
+    async fn shows(&self, element: &Element) -> Result<bool> {
+        // A reader started just now opens its session on its first read, which gets its own long wait: a read does it.
+        if self.ensure_reader().await? {
+            return Ok(false);
+        }
+
+        let (x, y) = element.tap_point();
+        let json = self.reader_get(&format!("/at?x={x}&y={y}")).await?;
+        Ok(parse(&json, true)?.first() == Some(element))
     }
 
     async fn tap_at(&self, x: f64, y: f64) -> Result<()> {
@@ -1005,7 +1018,7 @@ impl Device for Ios {
                 .await?;
             let recoveries = self.recoveries.load(std::sync::atomic::Ordering::Relaxed);
             while started.elapsed() < Duration::from_secs(60) {
-                if has_content(&self.screen_json(true).await.unwrap_or_default()) {
+                if has_content(&self.screen_json().await.unwrap_or_default()) {
                     break;
                 }
                 sleep(Duration::from_millis(150)).await;
@@ -1031,7 +1044,7 @@ impl Device for Ios {
             // single read here failed launches that had worked: look for a few seconds.
             let mut json = String::new();
             for _ in 0..20 {
-                json = self.screen_json(true).await.unwrap_or_default();
+                json = self.screen_json().await.unwrap_or_default();
                 if has_content(&json) {
                     break;
                 }
@@ -1181,7 +1194,7 @@ impl Device for Ios {
     }
 
     async fn screen_size(&self) -> Result<(f64, f64)> {
-        let tree: Value = serde_json::from_str(&self.screen_json(true).await?).map_err(device)?;
+        let tree: Value = serde_json::from_str(&self.screen_json().await?).map_err(device)?;
         let root = tree.as_array().and_then(|r| r.first()).unwrap_or(&tree);
         let f = frame(root);
         Ok((f.width, f.height))

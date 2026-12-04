@@ -1,8 +1,9 @@
 // Keeps one FBSimulatorControl session open and serves the booted simulator's accessibility tree as JSON on
 // 127.0.0.1:9009 (GET /describe, GET /ping), and input through one held HID session (GET /hid). /ping answers
 // `ok <udid> <build id> <pid> <started, unix seconds>`, so the driver can replace an old or stale reader by its pid.
-// The fetch and serialisation follow AXe 1.8.0's AccessibilityFetcher (MIT, github.com/cameroncooke/AXe), so the
-// JSON is `axe describe-ui`'s schema; build.sh builds idb's frameworks from source. Test tool, simulator only.
+// The fetch follows AXe 1.8.0's AccessibilityFetcher (MIT, github.com/cameroncooke/AXe) and the JSON is
+// `axe describe-ui`'s schema, each element's attributes asked in one request; build.sh builds idb's frameworks
+// from source. Test tool, simulator only.
 //   reader --udid <udid> [--port 9009]
 import FBControlCore
 import FBSimulatorControl
@@ -24,14 +25,6 @@ struct Hold {
 
 @MainActor
 final class Reader {
-  // AXe's legacy public schema. Xcode 27.0 returned an empty tree when `.traits` was requested; 27.1 doesn't.
-  static let requestKeys: Set<FBAXKeys> = [
-    .label, .frame, .value, .uniqueID, .type, .title, .frameDict, .help, .enabled, .customActions, .role,
-    .roleDescription, .subrole, .contentRequired, .pid, .traits,
-  ]
-  // What `see` reads (traits carry selected); fewer keys means fewer round trips per element. The pid costs none,
-  // and tells another process's element from the app's own with the same label and frame.
-  static let leanKeys: Set<FBAXKeys> = [.label, .value, .uniqueID, .frame, .frameDict, .type, .enabled, .traits, .pid]
 
   let udid: String
   var simulator: FBSimulator?
@@ -42,6 +35,8 @@ final class Reader {
   // The latest frontmost read's elements, by process, label and frame, and its screen: what `others` compares hits with.
   var known = Set<String>()
   var screen = CGRect.zero
+  // The latest frontmost read's process: an element of it at the centre of the screen means no other process's sheet is up.
+  var appPID: Int?
   var reloadedPID: Int?
 
   init(udid: String) {
@@ -64,11 +59,11 @@ final class Reader {
   }
 
   // The frontmost app's tree; like AXe, retry briefly while it has no children (just after boot or a launch).
-  func describe(lean: Bool = false) async throws -> Data {
+  func describe() async throws -> Data {
     guard let simulator else {
       throw NSError(domain: "reader", code: 2, userInfo: [NSLocalizedDescriptionKey: "Not set up"])
     }
-    let latest = try await read(simulator, lean: lean)
+    let latest = try await read(simulator)
     // A relaunched app reads as an empty 0×0 node until Accessibility is loaded into the new process, which idb
     // only does on a reader's first read; load it once per app process, through the first read's session (a
     // second session ends the reader), rather than restarting the reader.
@@ -77,7 +72,7 @@ final class Reader {
     }
     reloadedPID = pid
     try FBSimulatorControlFrameworkLoader.reloadAccessibility(withTimeout: 5)
-    return try await read(simulator, lean: lean)
+    return try await read(simulator)
   }
 
   // What other processes draw over the app (the document picker, Google's sign-in in SafariViewService and WebKit),
@@ -85,7 +80,7 @@ final class Reader {
   // leads up to its own root, and idb's remote pass drops WebKit's hits, so it's found by hit-testing: a grid 80
   // points apart over the screen says where the sheet is, and one 32 points apart inside that finds what a
   // container doesn't list (the picker's 36-point toolbar buttons). A hit is 3 to 4 ms; serialising one is a round
-  // trip per attribute of every descendant, so only a hit whose process, label and frame are new is serialised,
+  // trip per descendant, so only a hit whose process, label and frame are new is serialised,
   // and no point inside a labelled leaf already found is hit again. The picker on an iPad takes about 4 s; with no
   // sheet up it is one hit.
   func others() async throws -> Data {
@@ -94,7 +89,7 @@ final class Reader {
     }
 
     if screen.isEmpty {
-      _ = try await describe(lean: true)
+      _ = try await describe()
     }
 
     let screen = self.screen
@@ -118,12 +113,13 @@ final class Reader {
           }
           defer { hit.close() }
 
-          // The key goes in with the element, so one that fails to serialise is tried again at its next point.
-          guard !known.contains(try Reader.key(hit)),
-            let element = try? hit.serialize(
-              with: FBAccessibilityRequestOptions(nestedFormat: true, keys: Reader.leanKeys)
-            ).elements as? [String: Any]
-          else {
+          guard !known.contains(try Reader.key(hit)) else {
+            continue
+          }
+
+          // One that doesn't answer is tried again at its next point.
+          let (platform, token) = try Reader.platformElement(hit)
+          guard let element = Reader.batched(platform, token: token) else {
             continue
           }
 
@@ -138,18 +134,20 @@ final class Reader {
       }
     }
 
-    func centre() async throws -> String? {
+    func centre() async throws -> (key: String, pid: Int)? {
       guard let hit = try? await simulator.accessibilityElement(at: CGPoint(x: screen.midX, y: screen.midY)) else {
         return nil
       }
 
       defer { hit.close() }
-      return try Reader.key(hit)
+      return (try Reader.key(hit), try Reader.pid(hit))
     }
 
-    // The app's own element at the centre means no sheet is up. A sheet still arriving reports its elements where
-    // they aren't yet, so one whose centre changed during the scan is scanned again, once: the driver waits
-    // 15 s for an answer.
+    // The app's own element at the centre means no sheet is up, by its process rather than by the latest read
+    // listing it: just after a transition the hit can be something the read no longer has (a drawer's fading
+    // backdrop), and scanning for that took 3 s and found only the app. A sheet still arriving reports its
+    // elements where they aren't yet, so one whose centre changed during the scan is scanned again, once: the
+    // driver waits 15 s for an answer.
     var at = try await centre()
 
     for _ in 0..<2 {
@@ -158,7 +156,7 @@ final class Reader {
       leaves = []
       sheet = .null
 
-      if let at, known.contains(at) {
+      if let at, at.pid == appPID || known.contains(at.key) {
         break
       }
 
@@ -166,7 +164,7 @@ final class Reader {
       try await scan(sheet, step: 32)
       let now = try await centre()
 
-      if now == at {
+      if now?.key == at?.key {
         break
       }
 
@@ -181,20 +179,49 @@ final class Reader {
     return try JSONSerialization.data(withJSONObject: [root], options: [.prettyPrinted])
   }
 
-  // A hit's process, label and frame, read from idb's own element: its handle offers only `serialize`. build.sh pins idb,
-  // so the field can't be renamed unseen, and a handle without it is an error, never an empty answer.
+  // The element at a point, alone under a root the size of the screen as a read gives it: whether a target an
+  // earlier read found is still what's there, at the cost of one hit rather than a read. A hit is the innermost
+  // element, so one inside what a read names (a button's unnamed content) won't match, and the driver reads instead:
+  // nothing leads from a hit up to its parent.
+  func at(_ point: CGPoint) async throws -> Data {
+    guard let simulator else {
+      throw NSError(domain: "reader", code: 2, userInfo: [NSLocalizedDescriptionKey: "Not set up"])
+    }
+
+    if screen.isEmpty {
+      _ = try await describe()
+    }
+
+    let hit = try await simulator.accessibilityElement(at: point)
+    defer { hit.close() }
+    let (element, token) = try Reader.platformElement(hit)
+    let found = Reader.batched(element, token: token, children: false)
+    let root: [String: Any] = [
+      "type": "Application",
+      "frame": ["x": screen.minX, "y": screen.minY, "width": screen.width, "height": screen.height],
+      "children": found.map { [$0] } ?? [],
+    ]
+    return try JSONSerialization.data(withJSONObject: [root])
+  }
+
+  // A hit's process, label and frame, read from idb's own element.
   static func key(_ hit: FBAccessibilityElement) throws -> String {
-    guard let element = Mirror(reflecting: hit).children.first(where: { $0.label == "element" })?.value as? NSObject,
-      let frame = (element.value(forKey: "accessibilityFrame") as? NSValue)?.rectValue
-    else {
-      throw NSError(
-        domain: "reader", code: 7, userInfo: [NSLocalizedDescriptionKey: "idb's accessibility handle has no element"]
-      )
+    let (element, _) = try platformElement(hit)
+    guard let frame = (element.value(forKey: "accessibilityFrame") as? NSValue)?.rectValue else {
+      throw NSError(domain: "reader", code: 7, userInfo: [NSLocalizedDescriptionKey: "idb's accessibility element has no frame"])
     }
 
     let label = element.perform(Selector(("accessibilityLabel")))?.takeUnretainedValue() as? String
-    let pid = (element.value(forKey: "translation") as? NSObject)?.value(forKey: "pid") as? NSNumber
-    return key(pid: pid, label: label, frame: frame)
+    return key(pid: pid(element), label: label, frame: frame)
+  }
+
+  static func pid(_ hit: FBAccessibilityElement) throws -> Int {
+    pid(try platformElement(hit).0)?.intValue ?? 0
+  }
+
+  // idb's pid is an Int32, which bridges to NSNumber and not to Int.
+  static func pid(_ element: NSObject) -> NSNumber? {
+    (element.value(forKey: "translation") as? NSObject)?.value(forKey: "pid") as? NSNumber
   }
 
   static func key(_ element: [String: Any]) -> String {
@@ -229,24 +256,93 @@ final class Reader {
     }
   }
 
-  func read(_ simulator: FBSimulator, lean: Bool) async throws -> Data {
+  // What a read gives each element, asked in one request rather than idb's round trip per attribute: on the
+  // iPad a read took half the time when idle and the batched hits in `others` save the same per sheet element.
+  // These are the attributes the driver parses; the pid comes with the element and costs none, and tells another
+  // process's element from the app's own with the same label and frame. macOS names the label AXDescription.
+  static let batchedAttributes = [
+    "AXDescription", "AXValue", "AXIdentifier", "AXFrame", "AXRole", "AXEnabled", "AXTraits", "AXChildren",
+  ]
+  static let leafAttributes = batchedAttributes.filter { $0 != "AXChildren" }
+
+  // idb's handle and the token its request registered, which every element read through it must carry.
+  static func platformElement(_ handle: FBAccessibilityElement) throws -> (NSObject, String) {
+    let fields = Mirror(reflecting: handle).children
+    guard let element = fields.first(where: { $0.label == "element" })?.value as? NSObject,
+      let request = fields.first(where: { $0.label == "request" })?.value,
+      let token = Mirror(reflecting: request).children.first(where: { $0.label == "token" })?.value as? String
+    else {
+      throw NSError(
+        domain: "reader", code: 8, userInfo: [NSLocalizedDescriptionKey: "idb's accessibility handle has no element or token"]
+      )
+    }
+
+    return (element, token)
+  }
+
+  // An element and its children as idb's nested serialisation names them (`axe describe-ui`'s schema); none for
+  // one that can't answer, so it and what's under it are left out rather than read as an empty disabled box.
+  static func batched(_ element: NSObject, token: String, children deep: Bool = true) -> [String: Any]? {
+    let translation = element.value(forKey: "translation") as? NSObject
+    translation?.setValue(token, forKey: "bridgeDelegateToken")
+    let ask = Selector(("accessibilityMultipleAttributes:"))
+    guard element.responds(to: ask),
+      let got = element.perform(ask, with: deep ? batchedAttributes : leafAttributes)?
+        .takeUnretainedValue() as? [String: Any]
+    else {
+      return nil
+    }
+
+    func json(_ value: Any?) -> Any {
+      guard let value, !(value is NSNull) else {
+        return NSNull()
+      }
+
+      return JSONSerialization.isValidJSONObject([value]) ? value : String(describing: value)
+    }
+
+    let frame = (got["AXFrame"] as? NSValue)?.rectValue ?? .zero
+    var role = got["AXRole"] as? String
+    if let raw = role, raw.hasPrefix("AX") {
+      role = String(raw.dropFirst(2))
+    }
+
+    var values: [String: Any] = [
+      "AXLabel": json(got["AXDescription"]),
+      "AXFrame": NSStringFromRect(frame),
+      "AXValue": json(got["AXValue"]),
+      "AXUniqueId": json(got["AXIdentifier"]),
+      "type": json(role),
+      "frame": ["x": frame.origin.x, "y": frame.origin.y, "width": frame.size.width, "height": frame.size.height],
+      "pid": pid(element) ?? 0,
+      "traits": (got["AXTraits"] as? NSNumber).map { Array(AXExtractTraits($0.uint64Value)) } ?? NSNull(),
+    ]
+    // Left out when not answered, which the driver reads as enabled: only a stated false marks one disabled.
+    if let enabled = got["AXEnabled"] as? NSNumber {
+      values["enabled"] = enabled.boolValue
+    }
+
+    let children = (got["AXChildren"] as? [Any] ?? []).compactMap { $0 as? NSObject }
+    values["children"] = children.compactMap { batched($0, token: token) }
+    return values
+  }
+
+  func read(_ simulator: FBSimulator) async throws -> Data {
     var latest = Data()
     for attempt in 0..<5 {
       let element = try await simulator.accessibilityElementForFrontmostApplication()
       defer { element.close() }
-      let response = try element.serialize(
-        with: FBAccessibilityRequestOptions(nestedFormat: true, keys: lean ? Reader.leanKeys : Reader.requestKeys)
-      )
+      let (platform, token) = try Reader.platformElement(element)
+      let elements = [Reader.batched(platform, token: token) ?? [:]]
       latest = try JSONSerialization.data(
-        withJSONObject: response.elements, options: [.prettyPrinted]
+        withJSONObject: elements, options: [.prettyPrinted]
       )
       if Reader.hasDescendant(latest) {
-        if let root = (response.elements as? [[String: Any]])?.first {
-          var leaves: [CGRect] = []
-          known = []
-          Reader.collect(root, keys: &known, leaves: &leaves)
-          screen = Reader.rect(root)
-        }
+        var leaves: [CGRect] = []
+        known = []
+        Reader.collect(elements[0], keys: &known, leaves: &leaves)
+        screen = Reader.rect(elements[0])
+        appPID = Reader.pid(platform)?.intValue
         return latest
       }
       if attempt < 4 {
@@ -440,10 +536,32 @@ struct Main {
           var body: Data
           if line.hasPrefix("GET /describe") {
             do {
-              body = try await reader.describe(lean: line.hasPrefix("GET /describe?lean"))
+              body = try await reader.describe()
             } catch {
               status = "500 Error"
               body = error.localizedDescription.data(using: .utf8)!
+            }
+          } else if line.hasPrefix("GET /at?") {
+            // `/at?x=<points>&y=<points>`
+            let query = line.dropFirst("GET /at?".count).prefix { $0 != " " }
+            var point = [String: Double]()
+            for pair in query.split(separator: "&") {
+              let parts = pair.split(separator: "=", maxSplits: 1)
+              if parts.count == 2, let value = Double(parts[1]) {
+                point[String(parts[0])] = value
+              }
+            }
+
+            if let x = point["x"], let y = point["y"] {
+              do {
+                body = try await reader.at(CGPoint(x: x, y: y))
+              } catch {
+                status = "500 Error"
+                body = error.localizedDescription.data(using: .utf8)!
+              }
+            } else {
+              status = "400 Bad Request"
+              body = "at takes x and y".data(using: .utf8)!
             }
           } else if line.hasPrefix("GET /others") {
             do {

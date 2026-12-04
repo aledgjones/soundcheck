@@ -47,6 +47,14 @@ fn within(what: &str, value: u64, min: u64, max: u64, unit: &str) -> Result<()> 
     Ok(())
 }
 
+/// Whether `inner` lies wholly inside `outer`.
+fn encloses(outer: &Rect, inner: &Rect) -> bool {
+    inner.x >= outer.x
+        && inner.y >= outer.y
+        && inner.x + inner.width <= outer.x + outer.width
+        && inner.y + inner.height <= outer.y + outer.height
+}
+
 /// What [`Driver::preview_compare`] places and how it compares.
 #[derive(Debug, Clone)]
 pub struct CompareRequest {
@@ -73,6 +81,9 @@ pub struct Driver<D: Device> {
     /// The proxy the app reaches its services through, when the suite configures one; without it the network
     /// tools are unsupported.
     pub network: Option<crate::proxy::Network>,
+    /// The screen the last `see` or input settled on, the app's own and what other processes showed over it apart,
+    /// for the next touch to take its target from: taken by that touch, so it serves once.
+    last_screen: std::sync::Mutex<Option<(Vec<Element>, Vec<Element>)>>,
 }
 
 impl<D: Device> Driver<D> {
@@ -80,6 +91,7 @@ impl<D: Device> Driver<D> {
         Driver {
             device,
             network: None,
+            last_screen: std::sync::Mutex::new(None),
         }
     }
 
@@ -89,7 +101,12 @@ impl<D: Device> Driver<D> {
 
     pub async fn see(&self, filter: Option<&Matcher>, all: bool) -> Result<Vec<Element>> {
         let mut elements = self.device.read(all).await?;
-        elements.extend(self.over().await?);
+        let others = self.over().await?;
+        if !all {
+            self.keep_screen(&elements, &others);
+        }
+
+        elements.extend(others);
         Ok(match filter {
             Some(m) => elements.into_iter().filter(|e| m.matches(e)).collect(),
             None => elements,
@@ -100,8 +117,62 @@ impl<D: Device> Driver<D> {
     /// with what other processes show over it, read once.
     pub async fn settled(&self) -> Result<Vec<Element>> {
         let mut elements = self.held_still().await?;
-        elements.extend(self.over().await?);
+        let others = self.over().await?;
+        self.keep_screen(&elements, &others);
+        elements.extend(others);
         Ok(elements)
+    }
+
+    fn keep_screen(&self, app: &[Element], others: &[Element]) {
+        *self.last_screen.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((app.to_vec(), others.to_vec()));
+    }
+
+    /// The target from the screen the last `see` or input settled on, when one hit at its tap point shows it as it
+    /// was: no read, and no scan for a sheet another process draws (seconds each on iOS). Looked for as [`Self::find`]
+    /// would, the app's own screen first; one scrolled out of view, or anything the hit doesn't show unchanged, is
+    /// read for again. A hit is the innermost element, so a button whose own content is unnamed can't be shown by one;
+    /// a match inside its frame with the same label (its own text) can, and touching that touches the button.
+    async fn on_last_screen(&self, target: &Matcher, last: bool) -> Result<Option<Element>> {
+        let Some((app, others)) = self
+            .last_screen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        else {
+            return Ok(None);
+        };
+
+        let matches = |elements: Vec<Element>| {
+            let mut matching: Vec<Element> =
+                elements.into_iter().filter(|e| target.matches(e)).collect();
+            if last {
+                matching.reverse();
+            }
+
+            matching
+        };
+        let mut matching = matches(app);
+        if matching.is_empty() {
+            matching = matches(others);
+        }
+
+        let Some(found) = matching.first().filter(|e| e.scroll.is_none()).cloned() else {
+            return Ok(None);
+        };
+
+        let inside = matching.into_iter().skip(1).find(|e| {
+            e.scroll.is_none() && e.label == found.label && encloses(&found.frame, &e.frame)
+        });
+        for candidate in std::iter::once(found).chain(inside) {
+            match self.device.shows(&candidate).await {
+                Ok(true) => return Ok(Some(candidate)),
+                Err(e @ DriverError::Restarted(_)) => return Err(e),
+                _ => {}
+            }
+        }
+
+        Ok(None)
     }
 
     /// What other processes show over the app, beside a screen the app's own read already gave: a sheet that can't
@@ -257,6 +328,10 @@ impl<D: Device> Driver<D> {
                 ..Default::default()
             });
         }
+        if let Some(e) = self.on_last_screen(target, last).await? {
+            return Ok(e);
+        }
+
         let mut e = self.wait_for(target, TAP_WAIT_MS, last).await?;
         // Scrolled out of view: swipe its scroll view toward it a page at a time, as VoiceOver does, then touch it.
         for _ in 0..SCROLL_PAGES_MAX {

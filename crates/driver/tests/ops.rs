@@ -13,6 +13,10 @@ struct Fake {
     /// What another process shows over the app, and how many times it was read.
     others: Option<Vec<Element>>,
     others_reads: Mutex<u32>,
+    /// How many times the app's screen was read.
+    reads: Mutex<u32>,
+    /// The elements a hit at their tap point shows as they were read.
+    shown: Vec<Element>,
 }
 
 impl Fake {
@@ -24,6 +28,8 @@ impl Fake {
             typed: Mutex::new(Vec::new()),
             others: None,
             others_reads: Mutex::new(0),
+            reads: Mutex::new(0),
+            shown: Vec::new(),
         }
     }
     fn with_others(screens: Vec<Vec<Element>>, others: Vec<Element>) -> Self {
@@ -42,6 +48,7 @@ impl Device for Fake {
         self.platform
     }
     async fn read(&self, _all: bool) -> Result<Vec<Element>> {
+        *self.reads.lock().unwrap() += 1;
         let mut screens = self.screens.lock().unwrap();
         Ok(if screens.len() > 1 {
             screens.remove(0)
@@ -52,6 +59,9 @@ impl Device for Fake {
     async fn read_others(&self) -> Result<Vec<Element>> {
         *self.others_reads.lock().unwrap() += 1;
         Ok(self.others.clone().unwrap_or_default())
+    }
+    async fn shows(&self, element: &Element) -> Result<bool> {
+        Ok(self.shown.contains(element))
     }
     async fn tap_at(&self, x: f64, y: f64) -> Result<()> {
         self.log(format!("tap {x},{y}"));
@@ -600,4 +610,67 @@ async fn fill_and_type_check_spaces_as_they_landed_and_see_shows_them() {
         let err = dropped.unwrap_err().to_string();
         assert!(err.contains("Collection name shows \"Hymns\""), "{err}");
     }
+}
+
+fn reads(driver: &Driver<Fake>) -> u32 {
+    std::mem::take(&mut *driver.device.reads.lock().unwrap())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_tap_after_the_screen_settled_takes_its_target_from_it_when_a_hit_shows_it() {
+    let driver = Driver::new(Fake {
+        shown: vec![el("Save", 20.0)],
+        ..Fake::new(vec![vec![el("Cancel", 0.0), el("Save", 20.0)]])
+    });
+    driver.settled().await.unwrap();
+    reads(&driver);
+    driver.tap(&m("Save"), false).await.unwrap();
+    assert_eq!(reads(&driver), 0);
+    assert_eq!(*driver.device.actions.lock().unwrap(), ["tap 25,5"]);
+    // It serves once: the next tap, with no input settled since, reads.
+    driver.tap(&m("Save"), false).await.unwrap();
+    assert!(reads(&driver) > 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_tap_reads_again_when_the_hit_shows_something_else() {
+    let driver = Driver::new(Fake::new(vec![vec![el("Save", 20.0)]]));
+    driver.see(None, false).await.unwrap();
+    reads(&driver);
+    driver.tap(&m("Save"), false).await.unwrap();
+    assert!(reads(&driver) > 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_button_a_hit_cant_show_is_touched_by_its_own_text_without_scanning_again() {
+    let button = Element {
+        frame: Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 40.0,
+        },
+        ..el("Recents", 0.0)
+    };
+    let text = el("Recents", 30.0);
+    let driver = Driver::new(Fake {
+        shown: vec![text.clone()],
+        ..Fake::with_others(vec![vec![el("Library", 200.0)]], vec![button, text])
+    });
+    driver.settled().await.unwrap();
+    let scans = *driver.device.others_reads.lock().unwrap();
+    driver.tap(&m("Recents"), false).await.unwrap();
+    assert_eq!(*driver.device.others_reads.lock().unwrap(), scans);
+    assert_eq!(*driver.device.actions.lock().unwrap(), ["tap 35,5"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_kept_screen_looks_in_the_app_before_other_processes() {
+    let driver = Driver::new(Fake {
+        shown: vec![el("Continue", 0.0), el("Continue", 50.0)],
+        ..Fake::with_others(vec![vec![el("Continue", 0.0)]], vec![el("Continue", 50.0)])
+    });
+    driver.settled().await.unwrap();
+    driver.tap(&m("Continue"), true).await.unwrap();
+    assert_eq!(*driver.device.actions.lock().unwrap(), ["tap 5,5"]);
 }

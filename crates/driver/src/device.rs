@@ -166,6 +166,12 @@ pub trait Device {
     async fn read_others(&self) -> Result<Vec<Element>> {
         Ok(Vec::new())
     }
+    /// Whether `element`, from an earlier read, is what's at its tap point now, asked of that one point: lets a tap
+    /// take its target from the screen the last input settled on instead of reading it again. `false` where a
+    /// platform can't ask one point cheaply, so its taps read.
+    async fn shows(&self, _element: &Element) -> Result<bool> {
+        Ok(false)
+    }
     async fn tap_at(&self, x: f64, y: f64) -> Result<()>;
     async fn hold_at(&self, x: f64, y: f64, ms: u64) -> Result<()>;
     /// One finger along `stops`, as [`touch_script`] describes; with `keep` it stays down at the last until `release`.
